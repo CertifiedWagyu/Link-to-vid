@@ -5,7 +5,6 @@ import rateLimit from 'express-rate-limit';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
@@ -14,7 +13,9 @@ import {
   RATE_LIMIT_WINDOW_MS, RATE_LIMIT_MAX, FFMPEG_DIR,
 } from './lib/config.js';
 import { normalizeUrl, isSafeUrl, MAX_URL_LENGTH } from './lib/validator.js';
-import { fetchInfo, formatDuration, bestThumbnail, runYtDlp } from './lib/ytdlp.js';
+import {
+  fetchInfo, formatDuration, bestThumbnail, runYtDlpSmart, commonArgs, getCookiesFile, getYtDlpVersion,
+} from './lib/ytdlp.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -99,11 +100,7 @@ function ffmpegArgs() {
   return args;
 }
 
-function cookieArgs() {
-  const p = process.env.COOKIES_FILE;
-  if (p && fs.existsSync(p)) return ['--cookies', p];
-  return [];
-}
+
 
 function deriveFormats(info) {
   const formats = Array.isArray(info.formats) ? info.formats : [];
@@ -183,7 +180,13 @@ function sanitizeFileName(name) {
 // --- Routes ---
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, ffmpeg: FFMPEG_DIR !== null });
+  res.json({
+    ok: true,
+    ffmpeg: FFMPEG_DIR !== null,
+    ytdlp: getYtDlpVersion(),
+    cookies: Boolean(getCookiesFile()),
+    impersonate: process.env.YTDLP_IMPERSONATE_FALLBACK || null,
+  });
 });
 
 app.post('/api/analyze', async (req, res) => {
@@ -225,14 +228,35 @@ app.post('/api/analyze', async (req, res) => {
 });
 
 function friendlyError(msg) {
-  const m = msg.toLowerCase();
-  if (m.includes('private') || m.includes('login') || m.includes('sign in')) return 'This video is private or requires login. Only public content you have permission to download is supported.';
+  const m = String(msg || '').toLowerCase();
+  if (m.includes('comfortable for some audiences') || m.includes('sensitive')) {
+    return 'This post is marked sensitive/restricted, so the platform requires a logged-in account. Only public content you own or have permission to use is supported.';
+  }
+  if (m.includes('confirm you are not a bot') || m.includes('not a bot') || m.includes('captcha')) {
+    return 'The platform is asking for human verification (bot check). Try again later or use a different link.';
+  }
+  if (m.includes('rate limit') || m.includes('too many requests') || m.includes('http error 429')) {
+    return 'The platform is rate-limiting our server. Please wait a few minutes and try again.';
+  }
+  if (m.includes('private') || m.includes('login') || m.includes('sign in') || m.includes('log in')) {
+    return 'This video is private or requires login. Only public content you have permission to download is supported.';
+  }
+  if (m.includes('age') && (m.includes('restrict') || m.includes('confirm'))) {
+    return 'This video is age-restricted and cannot be downloaded without an account.';
+  }
   if (m.includes('drm') || m.includes('protected')) return 'This content is DRM-protected and cannot be downloaded.';
   if (m.includes('unsupported url') || m.includes('no suitable')) return 'This URL or platform is not supported.';
   if (m.includes('geo') || m.includes('not available in your country')) return 'This video is not available in the server region.';
-  if (m.includes('http error 403') || m.includes('forbidden')) return 'Access denied by the platform. Downloading may be blocked.';
-  if (m.includes('404') || m.includes('not found')) return 'Video not found. Check the URL.';
-  return msg.slice(0, 300);
+  if (m.includes('unexpected response from webpage') || m.includes('unable to extract')) {
+    return 'The platform blocked the request from our server. Please try again in a few minutes, or use the full video URL instead of a short link.';
+  }
+  if (m.includes('http error 403') || m.includes('forbidden')) return 'Access denied by the platform. The video may be region-locked or temporarily blocked.';
+  if (m.includes('http error 404') || m.includes('not found') || m.includes('does not exist')) return 'Video not found. Check the URL.';
+  if (m.includes('timed out') || m.includes('timeout')) return 'The platform took too long to respond. Please try again.';
+  if (m.includes('requested format is not available')) return 'That quality is not available for this video. Choose another quality.';
+  if (m.includes('no video formats') || m.includes('no formats')) return 'No downloadable formats were found for this link.';
+  if (m.includes('cancelled')) return 'Download cancelled.';
+  return msg.slice(0, 300) || 'Something went wrong. Please try again.';
 }
 
 app.post('/api/convert', async (req, res) => {
@@ -278,7 +302,7 @@ async function processJob(job) {
 
   updateJob(job, { status: 'downloading', progress: 5, message: 'Starting download...' });
 
-  const args = [...ffmpegArgs(), ...cookieArgs(), '--no-playlist', '--no-warnings', '--newline', '-o', outTemplate];
+  const args = [...ffmpegArgs(), ...commonArgs(), '--newline', '-o', outTemplate];
 
   if (format === 'mp3') {
     const kbps = String(quality || '192').replace(/[^0-9]/g, '') || '192';
@@ -320,7 +344,7 @@ async function processJob(job) {
 
   args.push(url);
 
-  await runYtDlp(args, { onProgress, signal });
+  await runYtDlpSmart(args, { onProgress, signal });
 
   // find output file
   const files = fs.readdirSync(dir);
@@ -337,25 +361,42 @@ async function processJob(job) {
 
   const ext = path.extname(chosen).toLowerCase();
   const expectedExt = format === 'mp3' ? '.mp3' : '.mp4';
-  // rename to expected ext if needed
   let finalPath = path.join(dir, chosen);
-  if (ext !== expectedExt) {
-    const newPath = path.join(dir, baseName + expectedExt);
-    fs.renameSync(finalPath, newPath);
-    finalPath = newPath;
-    chosen = path.basename(newPath);
+
+  // If the container is wrong (e.g. a .webm/.mkv downloaded for an MP4
+  // request) we must remux/transcode. Renaming alone produces a broken file.
+  const needsContainerFix = format === 'mp4' && ext !== '.mp4';
+
+  if (format === 'mp3') {
+    if (ext !== expectedExt) {
+      const newPath = path.join(dir, baseName + expectedExt);
+      fs.renameSync(finalPath, newPath);
+      finalPath = newPath;
+      chosen = path.basename(newPath);
+    }
   }
 
   // Ensure MP4 plays in common players (Windows Media Player, QuickTime, mobile)
   // by transcoding to H.264 + AAC when the downloaded streams aren't already compatible.
   if (format === 'mp4') {
-    const compat = await ensureCompatibleMp4(finalPath, dir, baseName, duration, (p, msg) => {
-      updateJob(job, { progress: p, message: msg });
-    }, signal);
+    const compat = await ensureCompatibleMp4(
+      finalPath, dir, baseName, duration,
+      (p, msg) => { updateJob(job, { progress: p, message: msg }); },
+      signal,
+      needsContainerFix,
+    );
     if (compat && compat !== finalPath) {
       try { fs.rmSync(finalPath, { force: true }); } catch {}
       finalPath = compat;
       chosen = path.basename(compat);
+    } else if (needsContainerFix) {
+      // Defensive: ensure the served file really is an .mp4.
+      const newPath = path.join(dir, baseName + expectedExt);
+      if (finalPath !== newPath) {
+        fs.renameSync(finalPath, newPath);
+        finalPath = newPath;
+        chosen = path.basename(newPath);
+      }
     }
   }
 
@@ -399,12 +440,12 @@ async function probeAudioCodec(filePath) {
   });
 }
 
-async function ensureCompatibleMp4(inputPath, dir, baseName, duration, onProgress, signal) {
+async function ensureCompatibleMp4(inputPath, dir, baseName, duration, onProgress, signal, forceRemux = false) {
   let vcodec = '';
   let acodec = '';
   try { vcodec = await probeCodecs(inputPath); } catch {}
   try { acodec = await probeAudioCodec(inputPath); } catch {}
-  const needTranscode = !(vcodec === 'h264' && (acodec === 'aac' || acodec === ''));
+  const needTranscode = forceRemux || !(vcodec === 'h264' && (acodec === 'aac' || acodec === ''));
   if (!needTranscode) return inputPath;
 
   onProgress?.(96, 'Optimizing for playback (converting to H.264/AAC)...');

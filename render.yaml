@@ -15,4 +15,6 @@ services:
         value: 3600
       - key: MAX_FILE_BYTES
         value: 4294967296
+      - key: YTDLP_IMPERSONATE_FALLBACK
+        value: chrome
     healthCheckPath: /api/health

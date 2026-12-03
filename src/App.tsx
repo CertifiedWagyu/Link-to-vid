@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import BackgroundRemover from './components/BackgroundRemover';
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') || '';
 
@@ -117,6 +118,8 @@ function PolicyPage({ view, onBack }: { view: string; onBack: () => void }) {
               downloaded videos. Temporary files are created on our server during processing and deleted
               automatically after download or after a short retention period. We may collect basic usage
               data such as IP address, browser type, and request timestamps for security and rate-limiting.
+              The Video Background Remover runs entirely in your browser: the video you choose is never
+              uploaded to our servers.
             </p>
             <h2 className="text-xl font-semibold mt-4">2. Cookies &amp; Advertising</h2>
             <p className="text-slate-400 text-sm leading-relaxed">
@@ -221,6 +224,7 @@ export default function App() {
   const [fileName, setFileName] = useState<string | null>(null);
   const [showAd, setShowAd] = useState(false);
   const [view, setView] = useState<'home' | 'privacy' | 'terms' | 'contact' | 'about'>('home');
+  const [tool, setTool] = useState<'download' | 'bg'>('download');
   const [adCountdown, setAdCountdown] = useState(10);
   const [adComplete, setAdComplete] = useState(false);
 
@@ -385,8 +389,9 @@ export default function App() {
             <span className="text-lg font-bold tracking-tight">VideoGrab</span>
           </div>
           <div className="hidden sm:flex items-center gap-6 text-sm text-slate-300">
-            <button onClick={() => { setView('home'); setTimeout(() => document.getElementById('platforms')?.scrollIntoView({ behavior: 'smooth' }), 50); }} className="hover:text-white transition">Platforms</button>
-            <button onClick={() => { setView('home'); setTimeout(() => document.getElementById('how')?.scrollIntoView({ behavior: 'smooth' }), 50); }} className="hover:text-white transition">How it works</button>
+            <button onClick={() => { setView('home'); setTool('download'); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-white transition">Downloader</button>
+            <button onClick={() => { setView('home'); setTool('bg'); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-white transition">Background Remover</button>
+            <button onClick={() => { setView('home'); setTool('download'); setTimeout(() => document.getElementById('how')?.scrollIntoView({ behavior: 'smooth' }), 50); }} className="hover:text-white transition">How it works</button>
             <button onClick={() => setView('about')} className="hover:text-white transition">About</button>
           </div>
           <a href="#converter" className="px-4 py-2 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-sm font-medium transition">
@@ -407,13 +412,34 @@ export default function App() {
             Free · No signup · No watermark
           </div>
           <h1 className="text-4xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight bg-gradient-to-r from-white via-violet-200 to-blue-300 bg-clip-text text-transparent">
-            Convert Videos to MP3 & MP4
+            {tool === 'bg' ? 'Remove Video Backgrounds' : 'Convert Videos to MP3 & MP4'}
           </h1>
           <p className="mt-5 text-base sm:text-lg text-slate-400 max-w-2xl mx-auto">
-            Paste a link from YouTube, TikTok, Instagram, Facebook and more. We analyze it and let you download in the quality you choose — audio or video.
+            {tool === 'bg'
+              ? 'Upload a video and cut out the person automatically. Replace the background with a green screen, a color, a blur, or your own image — all processed privately in your browser.'
+              : 'Paste a link from YouTube, TikTok, Instagram, Facebook and more. We analyze it and let you download in the quality you choose — audio or video.'}
           </p>
+
+          {/* Tool switcher */}
+          <div className="mt-7 inline-flex p-1 rounded-2xl bg-slate-900/70 border border-white/10 shadow-lg">
+            <button
+              onClick={() => { setTool('download'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+              className={`px-4 sm:px-5 py-2.5 rounded-xl text-sm font-semibold transition ${tool === 'download' ? 'bg-gradient-to-r from-violet-600 to-blue-600 text-white shadow' : 'text-slate-300 hover:text-white'}`}
+            >
+              Link Downloader
+            </button>
+            <button
+              onClick={() => { setTool('bg'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+              className={`px-4 sm:px-5 py-2.5 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${tool === 'bg' ? 'bg-gradient-to-r from-violet-600 to-blue-600 text-white shadow' : 'text-slate-300 hover:text-white'}`}
+            >
+              Background Remover
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">NEW</span>
+            </button>
+          </div>
         </section>
 
+        {tool === 'download' ? (
+          <>
         {/* Converter */}
         <section id="converter" className="max-w-3xl mx-auto px-4 sm:px-6 pb-12">
           <div className="rounded-3xl bg-white/[0.04] border border-white/10 p-5 sm:p-7 shadow-2xl shadow-violet-900/20 backdrop-blur">
@@ -571,7 +597,7 @@ export default function App() {
         {/* Supported platforms */}
         <section id="platforms" className="max-w-6xl mx-auto px-4 sm:px-6 py-12">
           <h2 className="text-2xl font-bold text-center mb-2">Supported Platforms</h2>
-          <p className="text-slate-400 text-center mb-8">Works with all major video platforms.</p>
+          <p className="text-slate-400 text-center mb-8">Public links from all major platforms. Availability depends on the source.</p>
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
             {PLATFORMS.map((p) => (
               <div key={p.name} className="rounded-2xl bg-white/[0.04] border border-white/10 p-5 text-center hover:border-white/20 transition">
@@ -583,7 +609,7 @@ export default function App() {
             ))}
           </div>
           <p className="text-xs text-slate-500 text-center mt-6">
-            Plus many more supported by yt-dlp. Private, DRM-protected, or login-required content is not supported.
+            Plus many more supported by yt-dlp. Private, sensitive, DRM-protected, or login-required content is not supported.
           </p>
         </section>
 
@@ -618,6 +644,10 @@ export default function App() {
             </p>
           </div>
         </section>
+          </>
+        ) : (
+          <BackgroundRemover />
+        )}
           </>
         )}
       </main>

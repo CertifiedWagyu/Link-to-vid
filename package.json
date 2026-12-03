@@ -5,9 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "concurrently -n server,client -c blue,green \"npm run dev:server\" \"npm run dev:client\"",
-    "dev:client": "vite",
+    "dev:client": "npm run copy:mediapipe && vite",
     "dev:server": "node --watch server/index.js",
-    "build": "tsc -b && vite build",
+    "copy:mediapipe": "node scripts/copy-mediapipe.mjs",
+    "build": "npm run copy:mediapipe && tsc -b && vite build",
     "start": "node server/index.js",
     "lint": "oxlint",
     "preview": "vite preview"
@@ -17,10 +18,12 @@
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "express-rate-limit": "^8.7.5",
+    "fix-webm-duration": "^1.0.6",
     "react": "^19.2.8",
     "react-dom": "^19.2.8"
   },
   "devDependencies": {
+    "@mediapipe/tasks-vision": "^1.2.3",
     "@tailwindcss/vite": "^4.3.3",
     "@types/node": "^24.13.3",
     "@types/react": "^19.2.18",
