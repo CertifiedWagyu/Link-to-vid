@@ -4,6 +4,15 @@ import fixWebmDuration from 'fix-webm-duration';
 type Phase = 'idle' | 'loading' | 'ready' | 'processing' | 'done' | 'error';
 type BgMode = 'green' | 'color' | 'blur' | 'image';
 
+type MaskState = {
+  w: number;
+  h: number;
+  history: Float32Array;
+  tmp: Float32Array;
+  output: Float32Array;
+  hasPrev: boolean;
+};
+
 type RunContext = {
   recorder: MediaRecorder;
   stream: MediaStream;
@@ -29,7 +38,7 @@ function even(n: number) {
 }
 
 function smoothstep(v: number) {
-  const t = Math.min(1, Math.max(0, (v - 0.2) / 0.55));
+  const t = Math.min(1, Math.max(0, (v - 0.32) / 0.48));
   return t * t * (3 - 2 * t);
 }
 
@@ -62,6 +71,27 @@ function drawCover(ctx: CanvasRenderingContext2D, img: HTMLImageElement, w: numb
   ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
 }
 
+// A 3x3 separable box blur hides hard/jagged mask edges without eroding the
+// person. It is intentionally small so shoulders, hands and hair stay intact.
+function boxBlur3(src: Float32Array, tmp: Float32Array, dst: Float32Array, w: number, h: number) {
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const left = x > 0 ? row + x - 1 : row + x;
+      const right = x < w - 1 ? row + x + 1 : row + x;
+      tmp[row + x] = (src[left] + src[row + x] + src[right]) / 3;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    const up = y > 0 ? row - w : row;
+    const down = y < h - 1 ? row + w : row;
+    for (let x = 0; x < w; x++) {
+      dst[row + x] = (tmp[up + x] + tmp[row + x] + tmp[down + x]) / 3;
+    }
+  }
+}
+
 export default function BackgroundRemover() {
   const [file, setFile] = useState<File | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
@@ -84,7 +114,12 @@ export default function BackgroundRemover() {
   const segmenterRef = useRef<import('@mediapipe/tasks-vision').ImageSegmenter | null>(null);
   const initRef = useRef<Promise<import('@mediapipe/tasks-vision').ImageSegmenter> | null>(null);
   const rafRef = useRef(0);
+  const previewRafRef = useRef(0);
   const lastUiRef = useRef(0);
+  const maskRef = useRef<MaskState | null>(null);
+  const lastVideoTimeRef = useRef(-1);
+  const lastInferenceAtRef = useRef(0);
+  const lastTimestampRef = useRef(0);
   const runRef = useRef<RunContext | null>(null);
   const audioGraphRef = useRef<{
     ctx: AudioContext;
@@ -102,6 +137,7 @@ export default function BackgroundRemover() {
   useEffect(() => {
     return () => {
       cancelAnimationFrame(rafRef.current);
+      cancelAnimationFrame(previewRafRef.current);
       if (runRef.current) {
         runRef.current.cancelled = true;
         try { runRef.current.recorder.stop(); } catch {}
@@ -122,13 +158,13 @@ export default function BackgroundRemover() {
       const vision = await import('@mediapipe/tasks-vision');
       const fileset = await vision.FilesetResolver.forVisionTasks('/mediapipe/wasm');
       const base = {
-        modelAssetPath: '/models/selfie_segmenter.tflite',
+        modelAssetPath: '/models/selfie_multiclass_256x256.tflite',
         delegate: 'GPU' as const,
       };
       const options = {
         baseOptions: base,
         runningMode: 'VIDEO' as const,
-        outputCategoryMask: false,
+        outputCategoryMask: true,
         outputConfidenceMasks: true,
       };
       let segmenter: import('@mediapipe/tasks-vision').ImageSegmenter;
@@ -146,30 +182,90 @@ export default function BackgroundRemover() {
     return initRef.current;
   }, []);
 
+  const resetMask = useCallback(() => {
+    maskRef.current = null;
+    lastVideoTimeRef.current = -1;
+    lastInferenceAtRef.current = 0;
+    lastTimestampRef.current = 0;
+  }, []);
+
+  const resetSegmenter = useCallback(() => {
+    try { segmenterRef.current?.close(); } catch {}
+    segmenterRef.current = null;
+    initRef.current = null;
+    resetMask();
+  }, [resetMask]);
+
+  const nextTimestamp = useCallback(() => {
+    const ts = Math.max(lastTimestampRef.current + 1, performance.now());
+    lastTimestampRef.current = ts;
+    return ts;
+  }, []);
+
   const outSize = useCallback((v: HTMLVideoElement) => {
     const scale = Math.min(1, maxDim / Math.max(v.videoWidth, v.videoHeight));
     return { w: even(v.videoWidth * scale), h: even(v.videoHeight * scale) };
   }, [maxDim]);
 
-  const composite = useCallback((
+  const updateMask = useCallback((
     result: import('@mediapipe/tasks-vision').ImageSegmenterResult,
-    video: HTMLVideoElement,
-    w: number,
-    h: number,
   ) => {
-    const out = canvasRef.current;
-    if (!out) return;
-    if (out.width !== w || out.height !== h) {
-      out.width = w;
-      out.height = h;
-    }
-    const ctx = out.getContext('2d');
-    const mask = result.confidenceMasks?.[0];
-    if (!ctx || !mask) return;
+    const masks = result.confidenceMasks;
+    const mask = masks?.[0];
+    if (!mask) return false;
 
     const mw = mask.width;
     const mh = mask.height;
     const conf = mask.getAsFloat32Array();
+    const count = Math.min(conf.length, mw * mh);
+    const category = result.categoryMask?.getAsUint8Array();
+    const categoryCount = category ? Math.min(category.length, count) : 0;
+
+    let state = maskRef.current;
+    if (!state || state.w !== mw || state.h !== mh) {
+      state = {
+        w: mw,
+        h: mh,
+        history: new Float32Array(mw * mh),
+        tmp: new Float32Array(mw * mh),
+        output: new Float32Array(mw * mh),
+        hasPrev: false,
+      };
+      maskRef.current = state;
+    }
+
+    // Multiclass returns one softmax mask per class: background is index 0,
+    // so every other class (hair, body, face, clothes, accessories) is the
+    // person. The single-mask selfie model already returns person confidence.
+    const backgroundFirst = masks.length > 1;
+    const personProbability = (i: number) => {
+      let raw = backgroundFirst ? 1 - conf[i] : conf[i];
+      if (backgroundFirst && category && i < categoryCount) {
+        // Background confidence alone is often uncertain on busy backgrounds.
+        // Use the winning class as a prior so ambiguous pixels stay background.
+        raw = category[i] === 0 ? Math.min(raw, 0.35) : Math.max(raw, 0.75);
+      }
+      return raw;
+    };
+
+    if (!state.hasPrev) {
+      for (let i = 0; i < count; i++) {
+        state.history[i] = personProbability(i);
+      }
+      state.hasPrev = true;
+    } else {
+      for (let i = 0; i < count; i++) {
+        const raw = personProbability(i);
+        const prev = state.history[i];
+        const diff = Math.abs(raw - prev);
+        // Keep up with real motion, but hold still edges steady so the cutout
+        // does not flicker or shimmer frame to frame.
+        const alpha = diff > 0.55 ? 0.82 : 0.52;
+        state.history[i] = prev + (raw - prev) * alpha;
+      }
+    }
+
+    boxBlur3(state.history, state.tmp, state.output, mw, mh);
 
     const maskCanvas = workRef.current.mask ?? (workRef.current.mask = document.createElement('canvas'));
     if (maskCanvas.width !== mw || maskCanvas.height !== mh) {
@@ -177,11 +273,11 @@ export default function BackgroundRemover() {
       maskCanvas.height = mh;
     }
     const mctx = maskCanvas.getContext('2d');
-    if (!mctx) return;
+    if (!mctx) return false;
     const maskData = mctx.createImageData(mw, mh);
-    for (let i = 0; i < conf.length; i++) {
-      const raw = smoothstep(conf[i]);
-      const a = invert ? 1 - raw : raw;
+    for (let i = 0; i < mw * mh; i++) {
+      const edge = smoothstep(state.output[i]);
+      const a = invert ? 1 - edge : edge;
       const p = i * 4;
       maskData.data[p] = 255;
       maskData.data[p + 1] = 255;
@@ -189,6 +285,19 @@ export default function BackgroundRemover() {
       maskData.data[p + 3] = Math.round(a * 255);
     }
     mctx.putImageData(maskData, 0, 0);
+    return true;
+  }, [invert]);
+
+  const composite = useCallback((video: HTMLVideoElement, w: number, h: number) => {
+    const out = canvasRef.current;
+    if (!out || !maskRef.current) return;
+    if (out.width !== w || out.height !== h) {
+      out.width = w;
+      out.height = h;
+    }
+    const ctx = out.getContext('2d');
+    const maskCanvas = workRef.current.mask;
+    if (!ctx || !maskCanvas) return;
 
     const person = workRef.current.person ?? (workRef.current.person = document.createElement('canvas'));
     if (person.width !== w || person.height !== h) {
@@ -246,21 +355,56 @@ export default function BackgroundRemover() {
     ctx.drawImage(person, 0, 0);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-  }, [bgColor, bgImage, invert, mode]);
+  }, [bgColor, bgImage, mode]);
 
-  const drawPreview = useCallback(() => {
+  const renderCurrentFrame = useCallback(() => {
     const video = videoRef.current;
     const segmenter = segmenterRef.current;
-    if (!video || !segmenter || !video.videoWidth || phase === 'processing') return;
+    if (!video || !segmenter || !video.videoWidth) return;
     const { w, h } = outSize(video);
     try {
-      const result = segmenter.segmentForVideo(video, performance.now());
-      composite(result, video, w, h);
+      const result = segmenter.segmentForVideo(video, nextTimestamp());
+      if (updateMask(result)) composite(video, w, h);
       result.close?.();
     } catch {
       // Preview is best-effort (e.g. video not ready yet).
     }
-  }, [composite, outSize, phase]);
+  }, [composite, nextTimestamp, outSize, updateMask]);
+
+  const drawPreview = useCallback(() => {
+    if (phase === 'processing' || runRef.current) return;
+    renderCurrentFrame();
+  }, [phase, renderCurrentFrame]);
+
+  const previewLoop = useCallback(function loop() {
+    const video = videoRef.current;
+    if (!video || phase === 'processing' || runRef.current) {
+      previewRafRef.current = 0;
+      return;
+    }
+    if (video.paused || video.ended) {
+      previewRafRef.current = 0;
+      return;
+    }
+    if (video.currentTime !== lastVideoTimeRef.current) {
+      lastVideoTimeRef.current = video.currentTime;
+      renderCurrentFrame();
+    }
+    previewRafRef.current = requestAnimationFrame(loop);
+  }, [phase, renderCurrentFrame]);
+
+  const handlePreviewPlay = useCallback(() => {
+    if (runRef.current) return;
+    lastVideoTimeRef.current = -1;
+    cancelAnimationFrame(previewRafRef.current);
+    previewRafRef.current = requestAnimationFrame(previewLoop);
+  }, [previewLoop]);
+
+  const handlePreviewPause = useCallback(() => {
+    cancelAnimationFrame(previewRafRef.current);
+    previewRafRef.current = 0;
+    drawPreview();
+  }, [drawPreview]);
 
   useEffect(() => {
     if (phase === 'ready' || phase === 'done') {
@@ -294,7 +438,10 @@ export default function BackgroundRemover() {
     }
 
     cancelAnimationFrame(rafRef.current);
+    cancelAnimationFrame(previewRafRef.current);
+    previewRafRef.current = 0;
     if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
+    resetSegmenter();
     resetResult();
     setError('');
     setPhase('loading');
@@ -304,7 +451,7 @@ export default function BackgroundRemover() {
     objectUrlRef.current = url;
     setFile(f);
     setVideoUrl(url);
-  }, [resetResult]);
+  }, [resetResult, resetSegmenter]);
 
   // Load metadata and the AI model after the video element has rendered.
   useEffect(() => {
@@ -327,7 +474,7 @@ export default function BackgroundRemover() {
           });
         }
         if (cancelled) return;
-        setMessage('Loading AI model…');
+        setMessage('Loading full-body AI model…');
         await ensureSegmenter();
         if (cancelled) return;
         setPhase('ready');
@@ -376,6 +523,8 @@ export default function BackgroundRemover() {
     }
     try { run.stream.getVideoTracks().forEach((t) => t.stop()); } catch {}
     cancelAnimationFrame(rafRef.current);
+    cancelAnimationFrame(previewRafRef.current);
+    previewRafRef.current = 0;
     const video = videoRef.current;
     if (video) video.pause();
   }, []);
@@ -385,12 +534,15 @@ export default function BackgroundRemover() {
     const canvas = canvasRef.current;
     if (!video || !canvas || !file) return;
 
+    cancelAnimationFrame(previewRafRef.current);
+    previewRafRef.current = 0;
     resetResult();
     setError('');
     setProgress(0);
     setPhase('processing');
-    setMessage('Preparing AI model…');
+    setMessage('Preparing full-body AI model…');
 
+    resetSegmenter();
     let segmenter: import('@mediapipe/tasks-vision').ImageSegmenter;
     try {
       segmenter = await ensureSegmenter();
@@ -409,6 +561,27 @@ export default function BackgroundRemover() {
     if (includeAudio) {
       try { await handleAudio(video); } catch { /* continue without audio */ }
     }
+
+    video.pause();
+    try {
+      video.currentTime = 0;
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => { if (done) return; done = true; video.removeEventListener('seeked', finish); resolve(); };
+        video.addEventListener('seeked', finish);
+        setTimeout(finish, 400);
+      });
+    } catch { /* ignore */ }
+    resetMask();
+
+    // Put a finished cutout on the canvas before recording starts, otherwise
+    // the first recorded frames can contain the untouched video.
+    try {
+      const first = segmenter.segmentForVideo(video, nextTimestamp());
+      updateMask(first);
+      composite(video, w, h);
+      first.close?.();
+    } catch { /* the render loop retries */ }
 
     const stream = canvas.captureStream(30);
     if (includeAudio && audioGraphRef.current) {
@@ -464,7 +637,9 @@ export default function BackgroundRemover() {
       // WebM show up as 0:00 or unseekable in many players. Patch it in.
       if (type === 'video/webm') {
         setMessage('Finalizing video…');
-        const durationMs = Math.max(0, Date.now() - run.startedAt);
+        const durationMs = Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration * 1000
+          : Math.max(0, Date.now() - run.startedAt);
         try {
           blob = await fixWebmDuration(blob, durationMs, { logger: false });
         } catch { /* keep the original recording if patching fails */ }
@@ -483,17 +658,6 @@ export default function BackgroundRemover() {
       setProgress(100);
       setMessage('');
     };
-
-    video.pause();
-    try {
-      video.currentTime = 0;
-      await new Promise<void>((resolve) => {
-        let done = false;
-        const finish = () => { if (done) return; done = true; video.removeEventListener('seeked', finish); resolve(); };
-        video.addEventListener('seeked', finish);
-        setTimeout(finish, 400);
-      });
-    } catch { /* ignore */ }
 
     recorder.start(1000);
     run.startedAt = Date.now();
@@ -514,6 +678,8 @@ export default function BackgroundRemover() {
 
     setMessage('Removing background — this runs in real time…');
     lastUiRef.current = 0;
+    lastVideoTimeRef.current = -1;
+    lastInferenceAtRef.current = 0;
 
     const loop = () => {
       const current = runRef.current;
@@ -522,16 +688,29 @@ export default function BackgroundRemover() {
         stopRecording(false);
         return;
       }
-      try {
-        const result = segmenter.segmentForVideo(video, performance.now());
-        composite(result, video, w, h);
-        result.close?.();
-      } catch {
-        run.failed = true;
-        stopRecording(false);
-        return;
-      }
+
       const now = performance.now();
+      const videoTime = video.currentTime;
+
+      // Inference only when a new decoded frame exists. Rendering still runs
+      // every animation frame, so a slower GPU/CPU makes the mask update less
+      // often instead of freezing the whole preview.
+      if (videoTime !== lastVideoTimeRef.current && now - lastInferenceAtRef.current >= 16) {
+        lastVideoTimeRef.current = videoTime;
+        lastInferenceAtRef.current = now;
+        try {
+          const result = segmenter.segmentForVideo(video, nextTimestamp());
+          updateMask(result);
+          result.close?.();
+        } catch {
+          run.failed = true;
+          stopRecording(false);
+          return;
+        }
+      }
+
+      composite(video, w, h);
+
       if (now - lastUiRef.current > 250) {
         lastUiRef.current = now;
         const d = video.duration || 1;
@@ -541,7 +720,7 @@ export default function BackgroundRemover() {
     };
 
     rafRef.current = requestAnimationFrame(loop);
-  }, [composite, ensureSegmenter, file, handleAudio, includeAudio, outSize, resetResult, stopRecording]);
+  }, [composite, ensureSegmenter, file, handleAudio, includeAudio, nextTimestamp, outSize, resetMask, resetResult, resetSegmenter, stopRecording, updateMask]);
 
   const handleCancel = useCallback(() => {
     stopRecording(true);
@@ -552,12 +731,15 @@ export default function BackgroundRemover() {
 
   const clearAll = useCallback(() => {
     cancelAnimationFrame(rafRef.current);
+    cancelAnimationFrame(previewRafRef.current);
+    previewRafRef.current = 0;
     stopRecording(true);
     if (objectUrlRef.current) {
       URL.revokeObjectURL(objectUrlRef.current);
       objectUrlRef.current = null;
     }
     resetResult();
+    resetSegmenter();
     const video = videoRef.current;
     if (video) {
       video.pause();
@@ -569,7 +751,7 @@ export default function BackgroundRemover() {
     setPhase('idle');
     setError('');
     setMessage('');
-  }, [resetResult, stopRecording]);
+  }, [resetResult, resetSegmenter, stopRecording]);
 
   const onBgImage = useCallback((f: File | undefined | null) => {
     if (!f || !f.type.startsWith('image/')) return;
@@ -636,8 +818,11 @@ export default function BackgroundRemover() {
                   controls
                   playsInline
                   onLoadedData={drawPreview}
+                  onPlay={handlePreviewPlay}
+                  onSeeking={() => resetMask()}
                   onSeeked={drawPreview}
-                  onPause={drawPreview}
+                  onPause={handlePreviewPause}
+                  onEnded={handlePreviewPause}
                   className="w-full rounded-2xl border border-white/10 bg-black aspect-video object-contain"
                 />
               </div>
@@ -830,10 +1015,10 @@ export default function BackgroundRemover() {
             </div>
 
             <p className="text-xs text-slate-500">
-              Works best on videos with a clearly visible person. The AI model only separates people from the background;
-              it cannot remove arbitrary objects. Web video recording does not preserve a real alpha channel, so the
-              green-screen option is designed for chroma-keying in an editor. Only process videos you own or have
-              permission to edit.
+              Uses a full-body model that keeps the person's hair, face, torso, clothes and accessories. Works best with
+              one clearly visible person; it cannot remove arbitrary objects. Web video recording does not preserve a
+              real alpha channel, so the green-screen option is designed for chroma-keying in an editor. Only process
+              videos you own or have permission to edit.
             </p>
           </div>
         )}

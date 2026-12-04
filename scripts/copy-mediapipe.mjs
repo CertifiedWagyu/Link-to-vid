@@ -30,11 +30,14 @@ async function main() {
     }
   }
 
-  const model = path.join(root, 'public', 'models', 'selfie_segmenter.tflite');
+  const model = path.join(root, 'public', 'models', 'selfie_multiclass_256x256.tflite');
   try {
-    await fs.access(model);
+    const stat = await fs.stat(model);
+    if (stat.size < 1_000_000) {
+      console.warn('[mediapipe] warning: the full-body segmentation model looks incomplete.');
+    }
   } catch {
-    console.warn('[mediapipe] warning: public/models/selfie_segmenter.tflite is missing.');
+    console.warn('[mediapipe] warning: public/models/selfie_multiclass_256x256.tflite is missing.');
   }
 }
 

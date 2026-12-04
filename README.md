@@ -1,11 +1,11 @@
 # VideoGrab — Online Video & Audio Downloader
 
-A modern full-stack app that converts public video links into downloadable MP3 or MP4 files. It also includes a browser-side **Video Background Remover** that replaces the background behind a person using MediaPipe selfie segmentation.
+A modern full-stack app that converts public video links into downloadable MP3 or MP4 files. It also includes a browser-side **Video Background Remover** that replaces the background behind a person using MediaPipe full-body person segmentation.
 
 ## Stack
 - Frontend: React 19 + Vite + Tailwind CSS 4 + TypeScript
 - Backend: Node.js (Express) + yt-dlp + FFmpeg
-- Background remover: MediaPipe Tasks Vision (`@mediapipe/tasks-vision`) running entirely in the browser
+- Background remover: MediaPipe Tasks Vision (`@mediapipe/tasks-vision`) with the full-body multiclass model, running entirely in the browser
 
 ## Prerequisites
 - Node.js 20+
@@ -29,7 +29,7 @@ Or both together:
 npm run dev
 ```
 
-`dev:client` and `build` copy the required MediaPipe WASM runtime into `public/mediapipe/wasm`. The files are generated, not committed. The segmentation model lives in `public/models/`.
+`dev:client` and `build` copy the required MediaPipe WASM runtime into `public/mediapipe/wasm`. The files are generated, not committed. The full-body multiclass segmentation model (`selfie_multiclass_256x256.tflite`) lives in `public/models/`; it segments hair, body, face, clothes and accessories so the whole person is preserved, not just a head-and-shoulders portrait.
 
 ## Production
 ```bash
