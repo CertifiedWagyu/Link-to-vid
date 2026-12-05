@@ -3,17 +3,7 @@ import BackgroundRemover from './components/BackgroundRemover';
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') || '';
 
-// Replace the contents of this component with your real ad network's code
-// (e.g., an AdSense <ins class="adsbygoogle"> block) to earn revenue.
-function AdSlot({ label }: { label: string }) {
-  return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6">
-      <div className="rounded-2xl border border-dashed border-white/15 bg-white/[0.02] p-6 text-center text-xs text-slate-500">
-        Ad slot: {label} — replace with your ad network code to monetize
-      </div>
-    </div>
-  );
-}
+ // Ad slots are intentionally not rendered until real ad code is approved/added.
 
 type FormatOption = { type: string; quality: string; label: string; filesize?: number | null };
 type Info = {
@@ -591,8 +581,6 @@ export default function App() {
             Only download content you own or have permission to use. Respect platform terms and copyright.
           </p>
         </section>
-
-        <AdSlot label="banner" />
 
         {/* Supported platforms */}
         <section id="platforms" className="max-w-6xl mx-auto px-4 sm:px-6 py-12">
